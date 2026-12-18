@@ -1,4 +1,4 @@
-import { createWorker } from "tesseract.js";
+import { createWorker, PSM } from "tesseract.js";
 import path from "path";
 import fs from "fs";
 import { exec } from "child_process";
@@ -77,6 +77,10 @@ export async function parseQuotationImage(imageFilePath: string): Promise<Extrac
 
   try {
     const worker = await getWorkerWithTimeout(5000);
+    await worker.setParameters({
+      tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+      preserve_interword_spaces: "1",
+    });
     const ocrTask = worker.recognize(preprocessed).then((r) => r.data?.text || "");
     const timeoutTask = new Promise<string>((_, reject) => {
       setTimeout(() => reject(new Error("OCR processing timed out")), 15000);

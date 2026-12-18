@@ -161,12 +161,12 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   const cropW = Math.max(1, cmax - cmin);
   const cropH = Math.max(1, rmax - rmin);
 
-  // Target optimal OCR width (~1800px) without blowing up memory on mobile phones
-  const MAX_WIDTH = 2200;
-  const MIN_WIDTH = 1400;
+  // Target optimal OCR width (~2400px) so small table fonts have sharp 25-35px character height
+  const MAX_WIDTH = 2600;
+  const MIN_WIDTH = 1800;
   let scale = 1;
   if (cropW < MIN_WIDTH) {
-    scale = Math.min(2.5, 1800 / cropW);
+    scale = Math.min(3.0, 2400 / cropW);
   } else if (cropW > MAX_WIDTH) {
     scale = MAX_WIDTH / cropW;
   }
@@ -186,18 +186,14 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   oCtx.imageSmoothingQuality = "high";
   oCtx.drawImage(analysisCanvas, cmin, rmin, cropW, cropH, 0, 0, outW, outH);
 
-  // Convert to high-contrast grayscale so colored headings & light blue rows read cleanly
+  // Clean grayscale conversion (NO aggressive brightness washout that erases thin table strokes)
   const outData = oCtx.getImageData(0, 0, outW, outH);
   const d = outData.data;
   for (let i = 0; i < d.length; i += 4) {
-    const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    // Mild contrast stretch around mid-light tones (keeps ink crisp, clears light tinted table stripes)
-    let v = (gray - 128) * 1.35 + 145;
-    if (v > 220) v = 255;
-    if (v < 0) v = 0;
-    d[i] = v;
-    d[i + 1] = v;
-    d[i + 2] = v;
+    const gray = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+    d[i] = gray;
+    d[i + 1] = gray;
+    d[i + 2] = gray;
   }
   oCtx.putImageData(outData, 0, 0);
 
@@ -228,6 +224,12 @@ export async function runBrowserOcr(
   activeProgressCb = onProgress || null;
   try {
     const worker = await getBrowserWorker();
+    const { PSM } = await import("tesseract.js");
+    // SINGLE_BLOCK + preserve_interword_spaces keeps invoice table rows intact on one line
+    await worker.setParameters({
+      tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+      preserve_interword_spaces: "1",
+    });
 
     if (signal?.aborted) {
       throw new DOMException("OCR cancelled", "AbortError");

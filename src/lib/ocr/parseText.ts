@@ -224,14 +224,14 @@ function extractCustomerDetails(lines: string[], fullText: string) {
     }
   }
 
-  // 2. "CUSTOMER DETAILS / BILLED TO:" block format
+  // 2. "CUSTOMER DETAILS / BILLED TO:" block format (tolerates slight OCR spacing/glitches)
   if (!name) {
     const billToIdx = headerLines.findIndex((l) =>
-      /(?:BILLED\s*TO|BILL\s*TO|CUSTOMER\s*DETAILS|SHIP\s*TO|PARTY\s*DETAILS|TO\s*[:.])/i.test(l)
+      /(?:BILLED\s*TO|BILL\s*TO|CUSTOMER\s*DETAILS|CUSTOMER\s+D\w{1,4}\s?\w{0,5}\s*[/|IJ]\s*B\w+\s*TO|SHIP\s*TO|PARTY\s*DETAILS)/i.test(l)
     );
     if (billToIdx !== -1) {
       // Check inline value after "Bill To:"
-      const inlineMatch = headerLines[billToIdx].match(/(?:BILLED\s*TO|BILL\s*TO|TO)\s*[:.]\s*([A-Za-z].+)/i);
+      const inlineMatch = headerLines[billToIdx].match(/(?:BILLED\s*TO|BILL\s*TO|SHIP\s*TO)\s*[:.]\s*([A-Za-z].+)/i);
       if (inlineMatch && inlineMatch[1].trim().length >= 2 && !/CUSTOMER/i.test(inlineMatch[1])) {
         name = stripLeadingNoise(inlineMatch[1].replace(/^(?:Mr|Mrs|Ms|M\/s)\.?\s*/i, ""));
       } else {
@@ -390,7 +390,11 @@ function parseLineItemRow(rawLine: string, expectedNextRow: number): ExtractedLi
   tailSource = tailSource.replace(/\b(?:Rs\.?|INR|₹|Re\.?)\s*/gi, " ");
 
   // Match numbers at end of line (ignore negative signs unless actual minus)
-  const numericMatches = tailSource.match(/\b\d{1,3}(?:,\d{2,3})*(?:\.\d+)?\b|\b\d+(?:\.\d+)?\b/g) || [];
+  // Normalize OCR dot-as-thousands glitches like "52.500,00" or "52.500.00" -> "52500.00"
+  const normalizedTail = tailSource
+    .replace(/\b(\d{1,2})\.(\d{3})[,.](\d{2})\b/g, "$1$2.$3")
+    .replace(/\b(\d{1,2}),(\d{2}),(\d{3})(?:[.,](\d{2}))?\b/g, (_, a, b, c, d) => (d ? `${a}${b}${c}.${d}` : `${a}${b}${c}`));
+  const numericMatches = normalizedTail.match(/\b\d{1,3}(?:,\d{2,3})*(?:\.\d+)?\b|\b\d+(?:\.\d+)?\b/g) || [];
   const nums = numericMatches.map((n) => parseFloat(n.replace(/,/g, ""))).filter((n) => Number.isFinite(n) && n >= 0);
 
   let quantity = 1;
