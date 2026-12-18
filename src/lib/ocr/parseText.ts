@@ -227,7 +227,7 @@ function extractCustomerDetails(lines: string[], fullText: string) {
   // 2. "CUSTOMER DETAILS / BILLED TO:" block format (tolerates slight OCR spacing/glitches)
   if (!name) {
     const billToIdx = headerLines.findIndex((l) =>
-      /(?:BILLED\s*TO|BILL\s*TO|CUSTOMER\s*DETAILS|CUSTOMER\s+D\w{1,4}\s?\w{0,5}\s*[/|IJ]\s*B\w+\s*TO|SHIP\s*TO|PARTY\s*DETAILS)/i.test(l)
+      /(?:BILLED\s*TO|BILL\s*TO|CUSTOMER\s*DETAILS|CUSTOMER\s+D[A-Z\s]{1,10}\s*[/|IJ]\s*B[A-Z\s]{1,8}\s*TO|SHIP\s*TO|PARTY\s*DETAILS)/i.test(l)
     );
     if (billToIdx !== -1) {
       // Check inline value after "Bill To:"
@@ -433,6 +433,11 @@ function parseLineItemRow(rawLine: string, expectedNextRow: number): ExtractedLi
 
   // Require a sensible positive monetary amount for real rows
   if (amount <= 0 && rate <= 0) return null;
+
+  // Reject lines that are obviously random OCR noise with tiny fake amount (e.g. "E bp ECAT OBST S6AT tcsT 3")
+  if (amount < 20 && height === 0 && width === 0 && nums.length === 1) {
+    return null;
+  }
 
   // Clean description text
   let description = rest

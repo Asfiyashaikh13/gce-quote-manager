@@ -80,6 +80,7 @@ export async function parseQuotationImage(imageFilePath: string): Promise<Extrac
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
       preserve_interword_spaces: "1",
+      user_defined_dpi: "300",
     });
     const ocrTask = worker.recognize(preprocessed).then((r) => r.data?.text || "");
     const timeoutTask = new Promise<string>((_, reject) => {

@@ -1,5 +1,7 @@
 "use client";
 
+import { parseOcrText } from "./parseText";
+
 export interface BrowserOcrResult {
   rawText: string;
   confidence: number;
@@ -48,9 +50,6 @@ async function getBrowserWorker(): Promise<import("tesseract.js").Worker> {
   return cachedWorkerPromise;
 }
 
-/**
- * Loads an image File/Blob into an HTMLImageElement.
- */
 function loadImageFromFile(file: File | Blob): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
@@ -67,11 +66,23 @@ function loadImageFromFile(file: File | Blob): Promise<HTMLImageElement> {
   });
 }
 
+function scoreOcrCandidate(text: string, confidence: number): number {
+  const parsed = parseOcrText(text);
+  let score = confidence;
+  score += Math.min(parsed.items.length, 15) * 10;
+  if (parsed.customer.name.trim().length >= 3) score += 18;
+  if (parsed.customer.phone.trim().length === 10) score += 8;
+  if (parsed.totals.payable > 10) score += 12;
+  if (parsed.totals.subtotal > 10) score += 8;
+  return score;
+}
+
 /**
- * Pure client-side equivalent of ocr-crop.py:
- * 1. Detects and trims dark viewer UI borders (WhatsApp/Chrome PDF viewers).
- * 2. Upscales small documents to ~1800px width for crisp OCR accuracy.
- * 3. Applies gentle luminance contrast enhancement so blue/light table text reads sharply.
+ * Pure client-side image preprocessor (no API key, no Python):
+ * 1. Trims dark viewer UI borders (e.g. WhatsApp / Chrome PDF viewer).
+ * 2. Upscales small documents gently to ~2200px width without over-blurring.
+ * 3. Converts to clean grayscale (NO aggressive washout or Otsu binarization that hurts thin fonts).
+ * 4. Adds a 24px white padding border so edge text and lines don't touch the canvas edge.
  */
 async function preprocessImageCanvas(file: File | Blob): Promise<{
   canvas: HTMLCanvasElement;
@@ -81,7 +92,6 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
 
-  // Draw source image onto analysis canvas
   const analysisCanvas = document.createElement("canvas");
   analysisCanvas.width = srcW;
   analysisCanvas.height = srcH;
@@ -98,7 +108,7 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   let rmax = srcH;
   let wasCropped = false;
 
-  // Auto-crop dark viewer margins when image is large enough
+  // Auto-crop ONLY when there is a clearly dark surrounding frame (like WhatsApp/PDF viewer)
   if (srcW >= 400 && srcH >= 300) {
     const imgData = aCtx.getImageData(0, 0, srcW, srcH).data;
     const yTop = Math.min(50, Math.floor(srcH * 0.1));
@@ -127,9 +137,7 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
       }
     }
 
-    // Only crop if there is a meaningful dark frame (>8% of width trimmed)
-    if (firstCol !== -1 && lastCol - firstCol > 150 && lastCol - firstCol < srcW * 0.94) {
-      const innerW = lastCol - firstCol;
+    if (firstCol !== -1 && lastCol - firstCol > 150 && lastCol - firstCol < srcW * 0.92) {
       let firstRow = -1;
       let lastRow = -1;
       for (let y = yTop; y < yBot; y++) {
@@ -161,18 +169,20 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   const cropW = Math.max(1, cmax - cmin);
   const cropH = Math.max(1, rmax - rmin);
 
-  // Clean grayscale conversion — cap upscale to 2x so small tall A4 screenshots don't blur
   const MAX_WIDTH = 2400;
-  const MIN_WIDTH = 1600;
+  const MIN_WIDTH = 1800;
   let scale = 1;
   if (cropW < MIN_WIDTH) {
-    scale = Math.min(2.2, 2000 / cropW);
+    scale = Math.min(3.0, 2200 / cropW);
   } else if (cropW > MAX_WIDTH) {
     scale = MAX_WIDTH / cropW;
   }
 
-  const outW = Math.round(cropW * scale);
-  const outH = Math.round(cropH * scale);
+  const scaledW = Math.round(cropW * scale);
+  const scaledH = Math.round(cropH * scale);
+  const pad = 24;
+  const outW = scaledW + pad * 2;
+  const outH = scaledH + pad * 2;
 
   const outCanvas = document.createElement("canvas");
   outCanvas.width = outW;
@@ -184,8 +194,9 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   oCtx.fillRect(0, 0, outW, outH);
   oCtx.imageSmoothingEnabled = true;
   oCtx.imageSmoothingQuality = "high";
-  oCtx.drawImage(analysisCanvas, cmin, rmin, cropW, cropH, 0, 0, outW, outH);
+  oCtx.drawImage(analysisCanvas, cmin, rmin, cropW, cropH, pad, pad, scaledW, scaledH);
 
+  // Clean grayscale conversion (best accuracy in benchmarks vs washout / Otsu)
   const outData = oCtx.getImageData(0, 0, outW, outH);
   const d = outData.data;
   for (let i = 0; i < d.length; i += 4) {
@@ -213,7 +224,7 @@ export async function runBrowserOcr(
     throw new DOMException("OCR cancelled", "AbortError");
   }
 
-  onProgress?.({ stage: "Enhancing & cropping document image...", progress: 5 });
+  onProgress?.({ stage: "Preparing & cropping image...", progress: 5 });
   const { canvas, wasCropped } = await preprocessImageCanvas(file);
 
   if (signal?.aborted) {
@@ -225,10 +236,11 @@ export async function runBrowserOcr(
     const worker = await getBrowserWorker();
     const { PSM } = await import("tesseract.js");
 
-    // Pass 1: SINGLE_BLOCK keeps table rows intact on one line
+    // Pass 1: SINGLE_BLOCK + 300 DPI + preserved spacing keeps table rows intact left-to-right
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
       preserve_interword_spaces: "1",
+      user_defined_dpi: "300",
     });
 
     if (signal?.aborted) {
@@ -237,19 +249,29 @@ export async function runBrowserOcr(
 
     let bestResult = await worker.recognize(canvas);
     let bestConf = Math.round(bestResult.data?.confidence || 0);
+    let bestText = bestResult.data?.text || "";
+    let bestScore = scoreOcrCandidate(bestText, bestConf);
 
-    // Pass 2: if confidence is weak on bordered/A4 layouts, also try AUTO and keep the winner
-    if (bestConf < 55 && !signal?.aborted) {
-      onProgress?.({ stage: "Retrying with alternate page layout...", progress: 85 });
+    const firstParsed = parseOcrText(bestText);
+
+    // Pass 2: if few items or low confidence, also test PSM.AUTO and pick higher parsed quality
+    if ((firstParsed.items.length < 2 || bestConf < 60) && !signal?.aborted) {
+      onProgress?.({ stage: "Checking alternate layout for better accuracy...", progress: 85 });
       await worker.setParameters({
         tessedit_pageseg_mode: PSM.AUTO,
         preserve_interword_spaces: "1",
+        user_defined_dpi: "300",
       });
       const altResult = await worker.recognize(canvas);
       const altConf = Math.round(altResult.data?.confidence || 0);
-      if (altConf > bestConf + 3) {
+      const altText = altResult.data?.text || "";
+      const altScore = scoreOcrCandidate(altText, altConf);
+
+      if (altScore > bestScore) {
         bestResult = altResult;
         bestConf = altConf;
+        bestText = altText;
+        bestScore = altScore;
       }
     }
 
@@ -258,7 +280,7 @@ export async function runBrowserOcr(
     }
 
     return {
-      rawText: bestResult.data?.text || "",
+      rawText: bestText,
       confidence: bestConf,
       width: canvas.width,
       height: canvas.height,
