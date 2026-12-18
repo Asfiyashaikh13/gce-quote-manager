@@ -27,6 +27,7 @@ const nextConfig: NextConfig = {
   /* config options here */
   outputFileTracingIncludes: {
     "/**": ["./prisma/dev.db"],
+    "/api/quotes/ocr-import": ["./public/tessdata/**/*"],
   },
   turbopack: {
     rules: {

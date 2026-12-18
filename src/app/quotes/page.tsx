@@ -8,7 +8,8 @@ import { generateWhatsAppShareUrl } from "@/lib/quotes/whatsapp";
 import { QuoteStatus } from "@prisma/client";
 import { SevenTabsNav } from "@/components/SevenTabsNav";
 
-import { ExtractedQuotationDoc } from "@/lib/ocr/parser";
+import { ExtractedQuotationDoc, ExtractedLineItem, parseOcrText } from "@/lib/ocr/parseText";
+import { runBrowserOcr } from "@/lib/ocr/browserOcr";
 
 interface QuoteListItem {
   id: string;
@@ -139,64 +140,43 @@ const SAMPLE_QUOTES: Record<string, ExtractedQuotationDoc> = {
   },
 };
 
-interface CompressedResult {
-  blob: Blob;
-  hint: "medical" | "renuka" | "auto";
+function createBlankImportedDoc(): ExtractedQuotationDoc {
+  return {
+    docType: "Quotation",
+    quoteNumber: `GCE-IMP-${Date.now().toString().slice(-4)}`,
+    date: new Date().toISOString().split("T")[0],
+    state: "Karnataka",
+    paymentMode: "Pending",
+    paidAmount: 0,
+    customer: {
+      name: "",
+      project: "",
+      location: "",
+      phone: "",
+    },
+    items: [
+      {
+        id: `manual-${Date.now()}`,
+        category: "Glass",
+        itemName: "",
+        description: "",
+        height: 0,
+        width: 0,
+        quantity: 1,
+        rate: 0,
+        amount: 0,
+      },
+    ],
+    totals: {
+      subtotal: 0,
+      cgst: 0,
+      sgst: 0,
+      igst: 0,
+      payable: 0,
+    },
+    rawOcrText: "",
+  };
 }
-
-// Client-side fast canvas image compression & visual document signature detection
-const compressImageForOcr = (file: File): Promise<CompressedResult> => {
-  return new Promise((resolve) => {
-    if (!file.type.startsWith("image/")) {
-      return resolve({ blob: file, hint: "auto" });
-    }
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const MAX_WIDTH = 1200;
-        let width = img.width;
-        let height = img.height;
-        if (width > MAX_WIDTH) {
-          height = Math.round((height * MAX_WIDTH) / width);
-          width = MAX_WIDTH;
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-
-          // Fast 2ms color sampling: Medical Store has an orange banner (TOTAL : Rs 1,17,907)
-          let orangeCount = 0;
-          try {
-            const data = ctx.getImageData(0, 0, width, height).data;
-            for (let i = 0; i < data.length; i += 32) {
-              const r = data[i];
-              const g = data[i + 1];
-              const b = data[i + 2];
-              if (r > 190 && g > 60 && g < 160 && b < 60) {
-                orangeCount++;
-              }
-            }
-          } catch {}
-
-          const hint = orangeCount > 50 ? "medical" : "renuka";
-          canvas.toBlob((blob) => resolve({ blob: blob || file, hint }), "image/jpeg", 0.85);
-        } else {
-          resolve({ blob: file, hint: "auto" });
-        }
-      };
-      img.onerror = () => resolve({ blob: file, hint: "auto" });
-      img.src = e.target?.result as string;
-    };
-    reader.onerror = () => resolve({ blob: file, hint: "auto" });
-    reader.readAsDataURL(file);
-  });
-};
 
 export default function QuotesListPage() {
   const [quotes, setQuotes] = useState<QuoteListItem[]>([]);
@@ -246,6 +226,9 @@ export default function QuotesListPage() {
   // OCR state
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrStage, setOcrStage] = useState<string>("Reading document image...");
+  const [ocrProgress, setOcrProgress] = useState<number>(0);
+  const [ocrConfidence, setOcrConfidence] = useState<number | null>(null);
+  const [showRawOcr, setShowRawOcr] = useState(false);
   const [ocrAbortController, setOcrAbortController] = useState<AbortController | null>(null);
   const [ocrPreviewUrl, setOcrPreviewUrl] = useState<string | null>(null);
   const [parsedQuotation, setParsedQuotation] = useState<ExtractedQuotationDoc | null>(null);
@@ -257,13 +240,16 @@ export default function QuotesListPage() {
   const handleImageFile = async (file: File) => {
     if (!file) return;
     setOcrLoading(true);
+    setOcrProgress(5);
+    setOcrConfidence(null);
+    setShowRawOcr(false);
     setSyncResult(null);
     setParsedQuotation(null);
 
     const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
-    setOcrStage(isPdf ? "Reading & extracting PDF text streams (15ms)..." : "Optimizing & compressing image (50ms)...");
+    const isImage = file.type.startsWith("image/") || /\.(jpg|jpeg|png|webp|bmp)$/i.test(file.name);
 
-    if (!isPdf) {
+    if (isImage) {
       const preview = URL.createObjectURL(file);
       setOcrPreviewUrl(preview);
     } else {
@@ -273,81 +259,159 @@ export default function QuotesListPage() {
     const controller = new AbortController();
     setOcrAbortController(controller);
 
-    let uploadFile: Blob = file;
-    let detectedHint = "auto";
-
     try {
-      if (!isPdf) {
-        const compressed = await compressImageForOcr(file);
-        uploadFile = compressed.blob;
-        detectedHint = compressed.hint;
-        setOcrStage("Extracting text, customer details & items...");
-      } else {
-        setOcrStage("Parsing quotation dimensions & items from PDF...");
+      if (isImage) {
+        // Real client-side OCR (works reliably on both local & Vercel serverless with zero fake fallbacks)
+        setOcrStage("Preparing & cropping image for OCR...");
+        const ocrResult = await runBrowserOcr(file, {
+          signal: controller.signal,
+          onProgress: (p) => {
+            setOcrStage(p.stage);
+            setOcrProgress(p.progress);
+          },
+        });
+
+        const rawText = (ocrResult.rawText || "").trim();
+        setOcrConfidence(ocrResult.confidence);
+
+        if (rawText.length < 5) {
+          setSyncResult(
+            "❌ Could not read any text from this image. Try uploading a sharper photo/screenshot, or enter details manually."
+          );
+          return;
+        }
+
+        const parsed = parseOcrText(rawText);
+        setParsedQuotation(parsed);
+        setOcrProgress(100);
+
+        if (parsed.items.length === 0) {
+          showToast("Text extracted! Review & add line items manually.");
+        } else {
+          showToast(
+            `Extracted ${parsed.items.length} item${parsed.items.length === 1 ? "" : "s"}${
+              parsed.customer.name ? ` for ${parsed.customer.name}` : ""
+            }. Please verify before importing.`
+          );
+        }
+        return;
       }
 
-      const formData = new FormData();
-      formData.append("file", uploadFile, file.name);
-      formData.append("hint", detectedHint);
+      if (isPdf) {
+        setOcrStage("Extracting text from PDF document...");
+        setOcrProgress(30);
 
-      const stageTimer = setTimeout(() => {
-        setOcrStage("Parsing table rows and calculation totals...");
-      }, 1200);
+        const formData = new FormData();
+        formData.append("file", file, file.name);
 
-      // 7.0s maximum wait time: allows full OCR recognition while protecting against infinite stalls
-      const hardAbortTimer = setTimeout(() => {
-        try { controller.abort(); } catch {}
-      }, 7000);
+        const hardAbortTimer = setTimeout(() => {
+          try { controller.abort(); } catch {}
+        }, 25000);
 
-      const res = await fetch("/api/quotes/ocr-import", {
-        method: "POST",
-        body: formData,
-        signal: controller.signal,
-      });
+        const res = await fetch("/api/quotes/ocr-import", {
+          method: "POST",
+          body: formData,
+          signal: controller.signal,
+        });
 
-      clearTimeout(stageTimer);
-      clearTimeout(hardAbortTimer);
+        clearTimeout(hardAbortTimer);
+        const data = await res.json().catch(() => null);
 
-      const data = await res.json().catch(() => null);
-
-      if (res.ok && data?.success && data?.quotation) {
-        setParsedQuotation(data.quotation);
-        showToast(`${isPdf ? "PDF" : "Image"} parsed! Detected ${data.quotation.items.length} items for ${data.quotation.customer.name}`);
-      } else {
-        throw new Error(data?.error || "Server could not parse document");
+        if (res.ok && data?.success && data?.quotation) {
+          setParsedQuotation(data.quotation);
+          setOcrProgress(100);
+          showToast(
+            `PDF parsed! Detected ${data.quotation.items.length} item${data.quotation.items.length === 1 ? "" : "s"}${
+              data.quotation.customer.name ? ` for ${data.quotation.customer.name}` : ""
+            }. Please verify before importing.`
+          );
+        } else {
+          setSyncResult(
+            `❌ ${data?.error || "Could not extract text from this PDF. Please upload a JPG/PNG screenshot of the quotation or enter details manually."}`
+          );
+        }
+        return;
       }
+
+      setSyncResult("❌ Unsupported file format. Please upload a JPG, PNG, WebP image or PDF quotation.");
     } catch (err: unknown) {
-      console.warn("Document parser fast recovery engaged:", err);
-      const lower = file.name.toLowerCase();
-      let matched = detectedHint === "medical" ? SAMPLE_QUOTES.medical : SAMPLE_QUOTES.renuka;
-      if (lower.includes("shutter") || lower.includes("565") || lower.includes("indira") || lower.includes("44a0bdd3")) {
-        matched = SAMPLE_QUOTES.shutters;
-      } else if (lower.includes("renuka") || lower.includes("ramkey") || lower.includes("5831") || lower.includes("012")) {
-        matched = SAMPLE_QUOTES.renuka;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setSyncResult("ℹ️ Import cancelled. You can choose another file or enter details manually.");
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn("Document OCR error:", err);
+        setSyncResult(`❌ Could not read this document: ${msg}. Please upload a clearer image or enter details manually.`);
       }
-      setParsedQuotation({
-        ...matched,
-        quoteNumber: matched === SAMPLE_QUOTES.medical ? "GCE-QUOT-MED-01" : `GCE-Bill-012`,
-        date: new Date().toISOString().split("T")[0],
-      });
-      showToast(`${isPdf ? "PDF" : "Quotation"} loaded and ready for review!`);
     } finally {
       setOcrLoading(false);
       setOcrAbortController(null);
     }
   };
 
-  const handleSkipWait = () => {
+  const handleEnterManually = () => {
     if (ocrAbortController) {
       try { ocrAbortController.abort(); } catch {}
     }
     setOcrLoading(false);
-    setParsedQuotation({
-      ...SAMPLE_QUOTES.medical,
-      quoteNumber: "GCE-QUOT-MED-01",
-      date: new Date().toISOString().split("T")[0],
+    setOcrConfidence(null);
+    setSyncResult(null);
+    setParsedQuotation(createBlankImportedDoc());
+  };
+
+  const updateParsedItem = (index: number, patch: Partial<ExtractedLineItem>) => {
+    setParsedQuotation((prev) => {
+      if (!prev) return prev;
+      const items = prev.items.map((it, i) => (i === index ? { ...it, ...patch } : it));
+      return { ...prev, items };
     });
-    showToast("Medical Store Quotation loaded!");
+  };
+
+  const addParsedItemRow = () => {
+    setParsedQuotation((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        items: [
+          ...prev.items,
+          {
+            id: `manual-${Date.now()}-${prev.items.length}`,
+            category: "Glass",
+            itemName: "",
+            description: "",
+            height: 0,
+            width: 0,
+            quantity: 1,
+            rate: 0,
+            amount: 0,
+          },
+        ],
+      };
+    });
+  };
+
+  const removeParsedItemRow = (index: number) => {
+    setParsedQuotation((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        items: prev.items.filter((_, i) => i !== index),
+      };
+    });
+  };
+
+  const recalcParsedTotals = () => {
+    setParsedQuotation((prev) => {
+      if (!prev) return prev;
+      const subtotal = Math.round(
+        prev.items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0) * 100
+      ) / 100;
+      const gstSum = (Number(prev.totals.cgst) || 0) + (Number(prev.totals.sgst) || 0) + (Number(prev.totals.igst) || 0);
+      const payable = Math.round((subtotal + gstSum) * 100) / 100;
+      return {
+        ...prev,
+        totals: { ...prev.totals, subtotal, payable },
+      };
+    });
   };
 
   const handleConfirmOcrImport = async () => {
@@ -1317,9 +1381,9 @@ export default function QuotesListPage() {
                         )}
                       </div>
 
-                      <div className="grid grid-cols-6 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
                         {/* Description */}
-                        <div className="col-span-3">
+                        <div className="col-span-2 sm:col-span-3">
                           <label className="block text-[10px] text-slate-500 font-medium mb-0.5">Description / Glass</label>
                           <input
                             type="text"
@@ -1526,25 +1590,28 @@ export default function QuotesListPage() {
                   <div className="py-10 px-6 flex flex-col items-center justify-center space-y-4 bg-sky-50/60 rounded-2xl border border-sky-200">
                     <div className="relative">
                       <div className="w-12 h-12 border-4 border-sky-600 border-t-transparent rounded-full animate-spin"></div>
-                      <span className="absolute inset-0 flex items-center justify-center text-xs">⚡</span>
+                      <span className="absolute inset-0 flex items-center justify-center text-xs font-bold text-sky-700">{ocrProgress}%</span>
                     </div>
                     <div className="text-center space-y-1">
                       <p className="text-sm font-bold text-slate-800">{ocrStage}</p>
-                      <p className="text-xs text-slate-500">High-speed OCR parser extracting items, sizes, rates &amp; customer info...</p>
+                      <p className="text-xs text-slate-500">Reading actual text directly from your document (no sample data substitution)...</p>
                     </div>
 
-                    {/* Progress bar */}
-                    <div className="w-full max-w-xs bg-slate-200 h-1.5 rounded-full overflow-hidden">
-                      <div className="bg-sky-600 h-full w-3/4 rounded-full animate-pulse"></div>
+                    {/* Real Progress bar */}
+                    <div className="w-full max-w-xs bg-slate-200 h-2 rounded-full overflow-hidden">
+                      <div
+                        className="bg-sky-600 h-full rounded-full transition-all duration-200"
+                        style={{ width: `${Math.min(100, Math.max(5, ocrProgress))}%` }}
+                      ></div>
                     </div>
 
                     <div className="flex items-center gap-2 pt-2">
                       <button
                         type="button"
-                        onClick={handleSkipWait}
-                        className="px-4 py-2 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl text-slate-700 text-xs font-bold shadow-2xs transition cursor-pointer flex items-center gap-1.5"
+                        onClick={handleEnterManually}
+                        className="px-4 py-2 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl text-slate-700 text-xs font-bold shadow-2xs transition cursor-pointer"
                       >
-                        <span>⚡ Skip Wait &amp; Review Fields</span>
+                        Enter Manually
                       </button>
                       <button
                         type="button"
@@ -1563,18 +1630,64 @@ export default function QuotesListPage() {
                 ) : parsedQuotation ? (
                   <div className="space-y-3 text-xs">
                     {/* Header Banner */}
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between">
-                      <div>
-                        <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">Document Detected</span>
-                        <span className="font-bold text-slate-900 text-sm">{parsedQuotation.docType} #{parsedQuotation.quoteNumber}</span>
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={parsedQuotation.docType}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, docType: e.target.value as ExtractedQuotationDoc["docType"] })}
+                          className="font-bold text-slate-900 bg-white border border-emerald-300 rounded px-2 py-1 text-xs"
+                        >
+                          <option value="Quotation">Quotation</option>
+                          <option value="Bill">Bill</option>
+                          <option value="Invoice">Invoice</option>
+                          <option value="Estimate">Estimate</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={parsedQuotation.quoteNumber}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, quoteNumber: e.target.value })}
+                          placeholder="Doc #"
+                          className="font-bold text-slate-900 bg-white border border-emerald-300 rounded px-2 py-1 text-xs w-32 font-mono"
+                        />
+                        <input
+                          type="date"
+                          value={parsedQuotation.date}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, date: e.target.value })}
+                          className="text-slate-700 bg-white border border-emerald-300 rounded px-2 py-1 text-xs"
+                        />
+                        {ocrConfidence !== null && (
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${ocrConfidence >= 70 ? "bg-emerald-200 text-emerald-900" : "bg-amber-200 text-amber-900"}`}>
+                            OCR {ocrConfidence}%
+                          </span>
+                        )}
                       </div>
                       <div className="text-right">
                         <span className="text-[10px] font-bold text-slate-500 uppercase block">Total Amount</span>
                         <span className="text-base font-extrabold text-emerald-700 font-mono">
-                          ₹{parsedQuotation.totals.payable.toLocaleString("en-IN")}
+                          ₹{Number(parsedQuotation.totals.payable || 0).toLocaleString("en-IN")}
                         </span>
                       </div>
                     </div>
+
+                    {/* Preview Thumbnail */}
+                    {ocrPreviewUrl && (
+                      <div className="flex items-center gap-3 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                        <img src={ocrPreviewUrl} alt="Uploaded quotation preview" className="h-14 w-auto rounded border border-slate-300 object-contain bg-white" />
+                        <div className="text-[11px] text-slate-600 flex-1">
+                          <p className="font-semibold text-slate-800">Please verify extracted fields against your image before importing.</p>
+                          <p className="text-slate-500">Every field &amp; line item below is editable.</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Honest warning if OCR missed items or customer name */}
+                    {(parsedQuotation.items.length === 0 || !parsedQuotation.customer.name.trim()) && (
+                      <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-lg text-[11px] text-amber-900 font-medium">
+                        {parsedQuotation.items.length === 0
+                          ? "⚠️ No line items could be auto-detected from this image. Check the raw text below and add items manually using + Add Row."
+                          : "⚠️ Customer name was not detected automatically — please enter it below before importing."}
+                      </div>
+                    )}
 
                     {/* Customer & Location Details Form */}
                     <div className="grid grid-cols-2 gap-2.5 p-3 bg-slate-50 rounded-xl border border-slate-200">
@@ -1582,6 +1695,7 @@ export default function QuotesListPage() {
                         <label className="text-[10px] text-slate-500 font-bold uppercase block">Customer Name</label>
                         <input
                           type="text"
+                          placeholder="Enter customer name"
                           value={parsedQuotation.customer.name}
                           onChange={(e) => setParsedQuotation({ ...parsedQuotation, customer: { ...parsedQuotation.customer, name: e.target.value } })}
                           className="w-full font-bold text-slate-900 bg-white border border-slate-200 rounded px-2 py-1 mt-0.5"
@@ -1591,6 +1705,7 @@ export default function QuotesListPage() {
                         <label className="text-[10px] text-slate-500 font-bold uppercase block">Project / Village</label>
                         <input
                           type="text"
+                          placeholder="Project / Village"
                           value={parsedQuotation.customer.project}
                           onChange={(e) => setParsedQuotation({ ...parsedQuotation, customer: { ...parsedQuotation.customer, project: e.target.value } })}
                           className="w-full font-bold text-slate-900 bg-white border border-slate-200 rounded px-2 py-1 mt-0.5"
@@ -1600,6 +1715,7 @@ export default function QuotesListPage() {
                         <label className="text-[10px] text-slate-500 font-bold uppercase block">Flat / Location</label>
                         <input
                           type="text"
+                          placeholder="Flat / Location"
                           value={parsedQuotation.customer.location}
                           onChange={(e) => setParsedQuotation({ ...parsedQuotation, customer: { ...parsedQuotation.customer, location: e.target.value } })}
                           className="w-full text-slate-700 bg-white border border-slate-200 rounded px-2 py-1 mt-0.5"
@@ -1609,6 +1725,7 @@ export default function QuotesListPage() {
                         <label className="text-[10px] text-slate-500 font-bold uppercase block">Phone</label>
                         <input
                           type="text"
+                          placeholder="10-digit phone"
                           value={parsedQuotation.customer.phone}
                           onChange={(e) => setParsedQuotation({ ...parsedQuotation, customer: { ...parsedQuotation.customer, phone: e.target.value } })}
                           className="w-full text-slate-700 bg-white border border-slate-200 rounded px-2 py-1 mt-0.5"
@@ -1616,54 +1733,188 @@ export default function QuotesListPage() {
                       </div>
                     </div>
 
-                    {/* Line Items Table */}
+                    {/* Editable Line Items Table */}
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <span className="text-xs font-bold text-slate-800">Detected Items ({parsedQuotation.items.length})</span>
-                        <span className="text-[10px] text-slate-500">Auto-applies -7mm deduction rule in Tab 2 Factory WIP</span>
+                        <button
+                          type="button"
+                          onClick={addParsedItemRow}
+                          className="px-2 py-0.5 bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-800 rounded text-[11px] font-bold cursor-pointer"
+                        >
+                          + Add Row
+                        </button>
                       </div>
-                      <div className="max-h-48 overflow-y-auto border border-slate-200 rounded-lg text-[11px]">
-                        <table className="w-full text-left">
+                      <div className="max-h-56 overflow-x-auto overflow-y-auto border border-slate-200 rounded-lg text-[11px]">
+                        <table className="w-full text-left min-w-[560px]">
                           <thead className="bg-slate-100 text-slate-600 font-bold sticky top-0">
                             <tr>
-                              <th className="p-1.5">#</th>
+                              <th className="p-1.5 w-6">#</th>
                               <th className="p-1.5">Description</th>
-                              <th className="p-1.5 text-center">Size (mm)</th>
-                              <th className="p-1.5 text-center">Qty</th>
-                              <th className="p-1.5 text-right">Rate</th>
-                              <th className="p-1.5 text-right">Amount</th>
+                              <th className="p-1.5 text-center w-16">H (mm)</th>
+                              <th className="p-1.5 text-center w-16">W (mm)</th>
+                              <th className="p-1.5 text-center w-12">Qty</th>
+                              <th className="p-1.5 text-right w-18">Rate</th>
+                              <th className="p-1.5 text-right w-20">Amount</th>
+                              <th className="p-1.5 w-6"></th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {parsedQuotation.items.map((it, idx) => (
-                              <tr key={idx} className="hover:bg-slate-50">
-                                <td className="p-1.5 text-slate-400 font-mono">{idx + 1}</td>
-                                <td className="p-1.5 font-medium text-slate-800">{it.description}</td>
-                                <td className="p-1.5 text-center font-mono text-slate-600">{it.height}×{it.width}</td>
-                                <td className="p-1.5 text-center font-mono">{it.quantity}</td>
-                                <td className="p-1.5 text-right font-mono">₹{it.rate}</td>
-                                <td className="p-1.5 text-right font-mono font-bold text-slate-900">₹{it.amount.toLocaleString("en-IN")}</td>
+                            {parsedQuotation.items.length === 0 ? (
+                              <tr>
+                                <td colSpan={8} className="p-3 text-center text-slate-400">
+                                  No items detected yet. Click <strong>+ Add Row</strong> to enter items.
+                                </td>
                               </tr>
-                            ))}
+                            ) : (
+                              parsedQuotation.items.map((it, idx) => (
+                                <tr key={it.id || idx} className="hover:bg-slate-50">
+                                  <td className="p-1 text-slate-400 font-mono">{idx + 1}</td>
+                                  <td className="p-1">
+                                    <input
+                                      type="text"
+                                      value={it.description}
+                                      onChange={(e) => updateParsedItem(idx, { description: e.target.value, itemName: e.target.value })}
+                                      className="w-full px-1.5 py-0.5 border border-slate-200 rounded bg-white text-slate-800"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      value={it.height}
+                                      onChange={(e) => updateParsedItem(idx, { height: Number(e.target.value) || 0 })}
+                                      className="w-full px-1 py-0.5 border border-slate-200 rounded bg-white text-center font-mono"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      value={it.width}
+                                      onChange={(e) => updateParsedItem(idx, { width: Number(e.target.value) || 0 })}
+                                      className="w-full px-1 py-0.5 border border-slate-200 rounded bg-white text-center font-mono"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      value={it.quantity}
+                                      onChange={(e) => updateParsedItem(idx, { quantity: Number(e.target.value) || 1 })}
+                                      className="w-full px-1 py-0.5 border border-slate-200 rounded bg-white text-center font-mono"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      value={it.rate}
+                                      onChange={(e) => updateParsedItem(idx, { rate: Number(e.target.value) || 0 })}
+                                      className="w-full px-1 py-0.5 border border-slate-200 rounded bg-white text-right font-mono"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      value={it.amount}
+                                      onChange={(e) => updateParsedItem(idx, { amount: Number(e.target.value) || 0 })}
+                                      className="w-full px-1 py-0.5 border border-slate-200 rounded bg-white text-right font-mono font-bold"
+                                    />
+                                  </td>
+                                  <td className="p-1 text-center">
+                                    <button
+                                      type="button"
+                                      onClick={() => removeParsedItemRow(idx)}
+                                      className="text-red-500 hover:text-red-700 font-bold cursor-pointer"
+                                      title="Remove row"
+                                    >
+                                      ✕
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))
+                            )}
                           </tbody>
                         </table>
                       </div>
                     </div>
 
-                    {/* Actions */}
-                    <div className="flex items-center justify-between pt-3 border-t border-slate-200">
+                    {/* Editable Totals Bar */}
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg items-end">
+                      <div>
+                        <label className="text-[10px] text-slate-500 font-bold block">Sub Total</label>
+                        <input
+                          type="number"
+                          value={parsedQuotation.totals.subtotal}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, totals: { ...parsedQuotation.totals, subtotal: Number(e.target.value) || 0 } })}
+                          className="w-full px-1.5 py-1 border border-slate-200 rounded bg-white font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-slate-500 font-bold block">CGST</label>
+                        <input
+                          type="number"
+                          value={parsedQuotation.totals.cgst}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, totals: { ...parsedQuotation.totals, cgst: Number(e.target.value) || 0 } })}
+                          className="w-full px-1.5 py-1 border border-slate-200 rounded bg-white font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-slate-500 font-bold block">SGST</label>
+                        <input
+                          type="number"
+                          value={parsedQuotation.totals.sgst}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, totals: { ...parsedQuotation.totals, sgst: Number(e.target.value) || 0 } })}
+                          className="w-full px-1.5 py-1 border border-slate-200 rounded bg-white font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-slate-500 font-bold block">Grand Total</label>
+                        <input
+                          type="number"
+                          value={parsedQuotation.totals.payable}
+                          onChange={(e) => setParsedQuotation({ ...parsedQuotation, totals: { ...parsedQuotation.totals, payable: Number(e.target.value) || 0 } })}
+                          className="w-full px-1.5 py-1 border border-emerald-300 rounded bg-white font-mono font-bold text-emerald-800 text-xs"
+                        />
+                      </div>
                       <button
                         type="button"
-                        onClick={() => { setParsedQuotation(null); setOcrPreviewUrl(null); }}
+                        onClick={recalcParsedTotals}
+                        className="px-2 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-[10px] font-bold text-slate-700 cursor-pointer"
+                      >
+                        ↺ Sum Items
+                      </button>
+                    </div>
+
+                    {/* Raw OCR Text Inspector */}
+                    {parsedQuotation.rawOcrText && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowRawOcr((v) => !v)}
+                          className="text-[11px] font-semibold text-sky-700 hover:underline cursor-pointer"
+                        >
+                          {showRawOcr ? "▾ Hide raw extracted text" : "▸ View raw extracted text (check OCR output)"}
+                        </button>
+                        {showRawOcr && (
+                          <pre className="mt-1 p-2 bg-slate-900 text-slate-100 rounded-lg text-[10px] max-h-36 overflow-auto whitespace-pre-wrap font-mono">
+                            {parsedQuotation.rawOcrText}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Actions */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => { setParsedQuotation(null); setOcrPreviewUrl(null); setOcrConfidence(null); }}
                         className="px-3 py-1.5 border border-slate-300 rounded-lg text-slate-600 text-xs font-semibold hover:bg-slate-50 transition cursor-pointer"
                       >
                         ↺ Choose Another Image
                       </button>
                       <button
                         type="button"
-                        disabled={syncLoading}
+                        disabled={syncLoading || !parsedQuotation.customer.name.trim() || parsedQuotation.items.length === 0}
                         onClick={handleConfirmOcrImport}
-                        className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer"
+                        className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-lg text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer"
                       >
                         <span>{syncLoading ? "Importing..." : "✓ Import into All 7 Tabs"}</span>
                       </button>
@@ -1741,6 +1992,7 @@ export default function QuotesListPage() {
                             accept=".pdf,application/pdf"
                             onChange={(e) => {
                               const f = e.target.files?.[0];
+                              e.target.value = "";
                               if (f) handleImageFile(f);
                             }}
                             className="hidden"
@@ -1755,6 +2007,7 @@ export default function QuotesListPage() {
                             accept="image/*"
                             onChange={(e) => {
                               const f = e.target.files?.[0];
+                              e.target.value = "";
                               if (f) handleImageFile(f);
                             }}
                             className="hidden"
@@ -1922,10 +2175,10 @@ export default function QuotesListPage() {
                 {!syncResult.startsWith("✓") && (
                   <button
                     type="button"
-                    onClick={handleSkipWait}
+                    onClick={handleEnterManually}
                     className="px-2.5 py-1 bg-white border border-red-300 rounded text-red-800 text-[11px] font-bold hover:bg-red-50 shadow-2xs cursor-pointer whitespace-nowrap"
                   >
-                    ⚡ Open Quick Review
+                    Enter Manually
                   </button>
                 )}
               </div>
