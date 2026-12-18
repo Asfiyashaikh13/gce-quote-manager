@@ -161,12 +161,12 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   const cropW = Math.max(1, cmax - cmin);
   const cropH = Math.max(1, rmax - rmin);
 
-  // Target optimal OCR width (~2400px) so small table fonts have sharp 25-35px character height
-  const MAX_WIDTH = 2600;
-  const MIN_WIDTH = 1800;
+  // Clean grayscale conversion — cap upscale to 2x so small tall A4 screenshots don't blur
+  const MAX_WIDTH = 2400;
+  const MIN_WIDTH = 1600;
   let scale = 1;
   if (cropW < MIN_WIDTH) {
-    scale = Math.min(3.0, 2400 / cropW);
+    scale = Math.min(2.2, 2000 / cropW);
   } else if (cropW > MAX_WIDTH) {
     scale = MAX_WIDTH / cropW;
   }
@@ -186,7 +186,6 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
   oCtx.imageSmoothingQuality = "high";
   oCtx.drawImage(analysisCanvas, cmin, rmin, cropW, cropH, 0, 0, outW, outH);
 
-  // Clean grayscale conversion (NO aggressive brightness washout that erases thin table strokes)
   const outData = oCtx.getImageData(0, 0, outW, outH);
   const d = outData.data;
   for (let i = 0; i < d.length; i += 4) {
@@ -225,7 +224,8 @@ export async function runBrowserOcr(
   try {
     const worker = await getBrowserWorker();
     const { PSM } = await import("tesseract.js");
-    // SINGLE_BLOCK + preserve_interword_spaces keeps invoice table rows intact on one line
+
+    // Pass 1: SINGLE_BLOCK keeps table rows intact on one line
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
       preserve_interword_spaces: "1",
@@ -235,15 +235,31 @@ export async function runBrowserOcr(
       throw new DOMException("OCR cancelled", "AbortError");
     }
 
-    const result = await worker.recognize(canvas);
+    let bestResult = await worker.recognize(canvas);
+    let bestConf = Math.round(bestResult.data?.confidence || 0);
+
+    // Pass 2: if confidence is weak on bordered/A4 layouts, also try AUTO and keep the winner
+    if (bestConf < 55 && !signal?.aborted) {
+      onProgress?.({ stage: "Retrying with alternate page layout...", progress: 85 });
+      await worker.setParameters({
+        tessedit_pageseg_mode: PSM.AUTO,
+        preserve_interword_spaces: "1",
+      });
+      const altResult = await worker.recognize(canvas);
+      const altConf = Math.round(altResult.data?.confidence || 0);
+      if (altConf > bestConf + 3) {
+        bestResult = altResult;
+        bestConf = altConf;
+      }
+    }
 
     if (signal?.aborted) {
       throw new DOMException("OCR cancelled", "AbortError");
     }
 
     return {
-      rawText: result.data?.text || "",
-      confidence: Math.round(result.data?.confidence || 0),
+      rawText: bestResult.data?.text || "",
+      confidence: bestConf,
       width: canvas.width,
       height: canvas.height,
       wasCropped,
