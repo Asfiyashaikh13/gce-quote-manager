@@ -68,12 +68,16 @@ function loadImageFromFile(file: File | Blob): Promise<HTMLImageElement> {
 
 function scoreOcrCandidate(text: string, confidence: number): number {
   const parsed = parseOcrText(text);
-  let score = confidence;
-  score += Math.min(parsed.items.length, 15) * 10;
-  if (parsed.customer.name.trim().length >= 3) score += 18;
-  if (parsed.customer.phone.trim().length === 10) score += 8;
-  if (parsed.totals.payable > 10) score += 12;
-  if (parsed.totals.subtotal > 10) score += 8;
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean).length;
+  // Reward actually reading the page (items/lines/fields), not just high confidence on 6 stray header words
+  let score = confidence * 0.6;
+  score += Math.min(parsed.items.length, 15) * 15;
+  score += Math.min(lines, 40) * 1.2;
+  score += Math.min(text.trim().length, 2000) * 0.02;
+  if (parsed.customer.name.trim().length >= 3) score += 20;
+  if (parsed.customer.phone.trim().length === 10) score += 10;
+  if (parsed.totals.payable > 10) score += 15;
+  if (parsed.totals.subtotal > 10) score += 10;
   return score;
 }
 
@@ -313,6 +317,24 @@ export async function runBrowserOcr(
         bestConf = altConf;
         bestText = altText;
         bestScore = altScore;
+      }
+    }
+
+    // Also try SPARSE_TEXT fallback ONLY when both SINGLE_BLOCK & AUTO captured very little text
+    if (bestText.trim().length < 80 && !signal?.aborted) {
+      onProgress?.({ stage: "Retrying full-page text scan...", progress: 92 });
+      await worker.setParameters({
+        tessedit_pageseg_mode: PSM.SINGLE_COLUMN,
+        preserve_interword_spaces: "1",
+        user_defined_dpi: "300",
+      });
+      const colResult = await worker.recognize(canvas);
+      const colConf = Math.round(colResult.data?.confidence || 0);
+      const colText = colResult.data?.text || "";
+      if (scoreOcrCandidate(colText, colConf) > bestScore) {
+        bestResult = colResult;
+        bestConf = colConf;
+        bestText = colText;
       }
     }
 
