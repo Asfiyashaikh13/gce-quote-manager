@@ -10,6 +10,7 @@ import { SevenTabsNav } from "@/components/SevenTabsNav";
 
 import { ExtractedQuotationDoc, ExtractedLineItem, parseOcrText } from "@/lib/ocr/parseText";
 import { runBrowserOcr } from "@/lib/ocr/browserOcr";
+import { extractPdfInBrowser } from "@/lib/ocr/browserPdf";
 
 interface QuoteListItem {
   id: string;
@@ -298,38 +299,54 @@ export default function QuotesListPage() {
       }
 
       if (isPdf) {
-        setOcrStage("Extracting details from PDF document...");
-        setOcrProgress(30);
+        setOcrStage("Reading PDF text directly in browser...");
+        setOcrProgress(25);
 
-        const formData = new FormData();
-        formData.append("file", file, file.name);
+        const pdfResult = await extractPdfInBrowser(file);
 
-        const hardAbortTimer = setTimeout(() => {
-          try { controller.abort(); } catch {}
-        }, 25000);
+        if (pdfResult.previewBlob) {
+          setOcrPreviewUrl(URL.createObjectURL(pdfResult.previewBlob));
+        }
 
-        const res = await fetch("/api/quotes/ocr-import", {
-          method: "POST",
-          body: formData,
-          signal: controller.signal,
-        });
-
-        clearTimeout(hardAbortTimer);
-        const data = await res.json().catch(() => null);
-
-        if (res.ok && data?.success && data?.quotation) {
-          setParsedQuotation(data.quotation);
+        if (pdfResult.mode === "text" && pdfResult.rawText.trim().length >= 20) {
+          const parsed = parseOcrText(pdfResult.rawText);
+          setParsedQuotation(parsed);
+          setOcrConfidence(100);
           setOcrProgress(100);
           showToast(
-            `PDF parsed! Detected ${data.quotation.items.length} item${data.quotation.items.length === 1 ? "" : "s"}${
-              data.quotation.customer.name ? ` for ${data.quotation.customer.name}` : ""
+            `PDF read directly (100% exact text)! Found ${parsed.items.length} item${parsed.items.length === 1 ? "" : "s"}${
+              parsed.customer.name ? ` for ${parsed.customer.name}` : ""
             }.`
           );
-        } else {
-          setSyncResult(
-            `❌ ${data?.error || "Could not extract text from this PDF. Try uploading a clear JPG/PNG screenshot or enter details manually."}`
-          );
+          return;
         }
+
+        if (pdfResult.mode === "rendered" && pdfResult.previewBlob) {
+          setOcrStage("Scanned PDF detected — running OCR on page 1...");
+          setOcrProgress(45);
+          const ocrResult = await runBrowserOcr(pdfResult.previewBlob, {
+            signal: controller.signal,
+            onProgress: (p) => {
+              setOcrStage(p.stage);
+              setOcrProgress(p.progress);
+            },
+          });
+          const rawText = (ocrResult.rawText || "").trim();
+          setOcrConfidence(ocrResult.confidence);
+          if (rawText.length < 5) {
+            setSyncResult("❌ Could not read text from this scanned PDF. Try uploading a sharper image or enter details manually.");
+            return;
+          }
+          const parsed = parseOcrText(rawText);
+          setParsedQuotation(parsed);
+          setOcrProgress(100);
+          showToast(
+            `Scanned PDF read! Detected ${parsed.items.length} item${parsed.items.length === 1 ? "" : "s"}. Please verify before importing.`
+          );
+          return;
+        }
+
+        setSyncResult("❌ Could not extract text from this PDF. Try uploading a clear JPG/PNG screenshot or enter details manually.");
         return;
       }
 

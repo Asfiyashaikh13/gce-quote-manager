@@ -224,30 +224,41 @@ function extractCustomerDetails(lines: string[], fullText: string) {
     }
   }
 
-  // 2. "CUSTOMER DETAILS / BILLED TO:" block format (tolerates slight OCR spacing/glitches)
+  // 2. "CUSTOMER DETAILS / BILLED TO:" or "Bill To:" block format
+  // Supports Glass Care exact layout:
+  //   Line 1: Customer Name (optionally "Name    Project" on 2-column OCR)
+  //   Line 2: Location / Flat (optional)
+  //   Line 3: Project / Building (optional)
+  //   Line 4: "<State>, India"
   if (!name) {
     const billToIdx = headerLines.findIndex((l) =>
       /(?:BILLED\s*TO|BILL\s*TO|CUSTOMER\s*DETAILS|CUSTOMER\s+D[A-Z\s]{1,10}\s*[/|IJ]\s*B[A-Z\s]{1,8}\s*TO|SHIP\s*TO|PARTY\s*DETAILS)/i.test(l)
     );
     if (billToIdx !== -1) {
-      // Check inline value after "Bill To:"
       const inlineMatch = headerLines[billToIdx].match(/(?:BILLED\s*TO|BILL\s*TO|SHIP\s*TO)\s*[:.]\s*([A-Za-z].+)/i);
       if (inlineMatch && inlineMatch[1].trim().length >= 2 && !/CUSTOMER/i.test(inlineMatch[1])) {
         name = stripLeadingNoise(inlineMatch[1].replace(/^(?:Mr|Mrs|Ms|M\/s)\.?\s*/i, ""));
       } else {
-        for (let i = billToIdx + 1; i < Math.min(billToIdx + 4, headerLines.length); i++) {
+        const blockLines: string[] = [];
+        for (let i = billToIdx + 1; i < Math.min(billToIdx + 7, headerLines.length); i++) {
           const cand = headerLines[i].trim();
-          if (
-            cand.length >= 2 &&
-            !/^(?:Phone|Mob|Date|Address|GSTIN|Village|Flat|A\s*\d{2,4}\b)/i.test(cand)
-          ) {
-            // If two columns got merged (e.g. "Renuka Ma'am    Ramkey Utsav"), split on 2+ spaces
-            const parts = cand.split(/\s{2,}/).map((p) => p.trim()).filter(Boolean);
-            name = stripLeadingNoise(parts[0].replace(/^(?:Mr|Mrs|Ms|M\/s)\.?\s*/i, ""));
-            if (!project && parts[1] && !/phone|mob/i.test(parts[1])) {
-              project = stripLeadingNoise(parts[1]);
-            }
-            break;
+          if (!cand) continue;
+          if (/^(?:Phone|Mob|Date|GSTIN|Customer\s*GSTIN|S\.?\s*No|#\s+Item|Item\s+Description)/i.test(cand)) break;
+          if (/^[A-Za-z\s]+,\s*India$/i.test(cand)) break;
+          blockLines.push(cand);
+        }
+        if (blockLines.length > 0) {
+          const parts = blockLines[0].split(/\s{2,}/).map((p) => p.trim()).filter(Boolean);
+          name = stripLeadingNoise(parts[0].replace(/^(?:Mr|Mrs|Ms|M\/s)\.?\s*/i, ""));
+          if (!project && parts[1] && !/phone|mob/i.test(parts[1])) {
+            project = stripLeadingNoise(parts[1]);
+          }
+          if (blockLines.length >= 2 && !location) {
+            const locParts = blockLines[1].split(/\s{2,}/).map((p) => p.trim()).filter(Boolean);
+            location = stripLeadingNoise(locParts[0].replace(/,\s*(?:Karnataka|India).*$/i, ""));
+          }
+          if (blockLines.length >= 3 && !project) {
+            project = stripLeadingNoise(blockLines[2]);
           }
         }
       }
@@ -401,7 +412,27 @@ function parseLineItemRow(rawLine: string, expectedNextRow: number): ExtractedLi
   let rate = 0;
   let amount = 0;
 
-  if (nums.length >= 2) {
+  // Detect GCE Tax Invoice rows that contain inline GST % columns:
+  // e.g. "... <HSN> <Qty> <Rate> <CGST%> <CGSTAmt> <SGST%> <SGSTAmt> <Amount>"
+  // or   "... <HSN> <Qty> <Rate> <IGST%> <IGSTAmt> <Amount>"
+  const hasCgstSgstCols =
+    /\d+(?:\.\d+)?%.*\d+(?:\.\d+)?%/.test(rest) && nums.length >= 7;
+  const hasIgstCol =
+    !hasCgstSgstCols && /\d+(?:\.\d+)?%/.test(rest) && nums.length >= 5;
+
+  if (hasCgstSgstCols) {
+    // [... qty, rate, cgst%, cgstAmt, sgst%, sgstAmt, amount]
+    amount = nums[nums.length - 1];
+    rate = nums[nums.length - 6];
+    const q = nums[nums.length - 7];
+    if (q > 0 && q <= 5000) quantity = q;
+  } else if (hasIgstCol) {
+    // [... qty, rate, igst%, igstAmt, amount]
+    amount = nums[nums.length - 1];
+    rate = nums[nums.length - 4];
+    const q = nums[nums.length - 5];
+    if (q > 0 && q <= 5000) quantity = q;
+  } else if (nums.length >= 2) {
     amount = nums[nums.length - 1];
     rate = nums[nums.length - 2];
 

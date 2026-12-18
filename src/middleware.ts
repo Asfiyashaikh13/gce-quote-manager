@@ -24,6 +24,7 @@ export async function middleware(request: NextRequest) {
   if (
     pathname.startsWith("/_next") ||
     pathname.startsWith("/tessdata/") ||
+    pathname.startsWith("/pdfjs/") ||
     pathname === "/favicon.ico" ||
     pathname.startsWith("/api/integrations/") ||
     PUBLIC_PATHS.some((p) => pathname === p)
@@ -82,7 +83,7 @@ export const config = {
      * - api/integrations (public webhooks)
      * - public assets (svg, png, jpg, etc.)
      */
-    "/((?!_next/static|_next/image|tessdata/|favicon.ico|api/integrations|.*\\.(?:svg|png|jpg|jpeg|gif|webp|gz|traineddata)$).*)",
+    "/((?!_next/static|_next/image|tessdata/|pdfjs/|favicon.ico|api/integrations|.*\\.(?:svg|png|jpg|jpeg|gif|webp|gz|traineddata|mjs)$).*)",
   ],
 };
 

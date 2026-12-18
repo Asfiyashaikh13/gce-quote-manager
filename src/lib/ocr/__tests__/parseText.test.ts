@@ -140,4 +140,71 @@ describe("parseOcrText", () => {
     expect(doc.items[4].itemName).toContain("Front Glass");
     expect(doc.items[5].itemName).toContain("Centre Rack");
   });
+
+  it("parses exact Glass Care Bill multi-line customer block", () => {
+    const raw = `
+      GC   Glass Care Enterprises   BILL
+      #: GCE-Bill-088
+      Bill Date : 18/12/2026
+      GSTIN 29BNYPN6916L1ZU | 91-9045988552
+      Customer Details / Billed To:
+      Mohammed Imran
+      Flat 402
+      Skyline Heights
+      Karnataka, India
+      Phone: 9880011223
+      #   Item Description   Size / Dimensions   Qty   Rate   Amount
+      1   Toughened Glass 10mm   1800 x 900 mm   2   420.00   14,700.00
+      Sub Total   14,700.00
+      CGST (9%)   1,323.00
+      SGST (9%)   1,323.00
+      Total   17,346.00
+    `;
+    const doc = parseOcrText(raw);
+    expect(doc.docType).toBe("Bill");
+    expect(doc.quoteNumber).toBe("GCE-Bill-088");
+    expect(doc.customer.name).toBe("Mohammed Imran");
+    expect(doc.customer.location).toBe("Flat 402");
+    expect(doc.customer.project).toBe("Skyline Heights");
+    expect(doc.customer.phone).toBe("9880011223");
+    expect(doc.items).toHaveLength(1);
+    expect(doc.items[0].height).toBe(1800);
+    expect(doc.items[0].width).toBe(900);
+    expect(doc.items[0].quantity).toBe(2);
+    expect(doc.items[0].rate).toBe(420);
+    expect(doc.items[0].amount).toBe(14700);
+    expect(doc.totals.payable).toBe(17346);
+  });
+
+  it("parses exact Glass Care Tax Invoice rows with HSN and inline CGST/SGST columns", () => {
+    const raw = `
+      Glass Care Enterprises   TAX INVOICE
+      #: GCE-INV-102
+      Invoice Date : 18/12/2026
+      Bill To:
+      Priya Nair
+      Villa 12
+      Palm Meadows
+      Karnataka, India
+      Phone: 9845123456
+      # Description HSN/SAC Qty Rate CGST % CGST Amt SGST % SGST Amt Amount
+      1 Clear Mirror 5mm 7009 2 350.00 9% 63.00 9% 63.00 826.00
+      2 Toughened Partition 12mm 7007 1 1200.00 9% 108.00 9% 108.00 1,416.00
+      Sub Total 1,900.00
+      CGST (9%) 171.00
+      SGST (9%) 171.00
+      Total 2,242.00
+    `;
+    const doc = parseOcrText(raw);
+    expect(doc.docType).toBe("Invoice");
+    expect(doc.customer.name).toBe("Priya Nair");
+    expect(doc.items).toHaveLength(2);
+    expect(doc.items[0].quantity).toBe(2);
+    expect(doc.items[0].rate).toBe(350);
+    expect(doc.items[0].amount).toBe(826);
+    expect(doc.items[1].quantity).toBe(1);
+    expect(doc.items[1].rate).toBe(1200);
+    expect(doc.items[1].amount).toBe(1416);
+    expect(doc.totals.payable).toBe(2242);
+  });
 });

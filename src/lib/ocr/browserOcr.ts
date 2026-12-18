@@ -164,6 +164,47 @@ async function preprocessImageCanvas(file: File | Blob): Promise<{
         wasCropped = true;
       }
     }
+    // Trim thin dark vertical/horizontal scanner or screenshot borders on outer 8% edges
+    const maxEdgeX = Math.floor(srcW * 0.08);
+    const maxEdgeY = Math.floor(srcH * 0.08);
+    if (!wasCropped) {
+      let lx = 0;
+      while (lx < maxEdgeX && colMeans[lx] < 160) lx++;
+      let rx = srcW - 1;
+      while (rx > srcW - 1 - maxEdgeX && colMeans[rx] < 160) rx--;
+      if (lx > 0 || rx < srcW - 1) {
+        cmin = lx;
+        cmax = rx + 1;
+        wasCropped = true;
+      }
+      let ty = 0;
+      while (ty < maxEdgeY) {
+        let sum = 0; let cnt = 0;
+        for (let x = cmin; x < cmax; x += 4) {
+          const idx = (ty * srcW + x) * 4;
+          sum += 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+          cnt++;
+        }
+        if (cnt > 0 && sum / cnt < 160) ty++;
+        else break;
+      }
+      let by = srcH - 1;
+      while (by > srcH - 1 - maxEdgeY) {
+        let sum = 0; let cnt = 0;
+        for (let x = cmin; x < cmax; x += 4) {
+          const idx = (by * srcW + x) * 4;
+          sum += 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+          cnt++;
+        }
+        if (cnt > 0 && sum / cnt < 160) by--;
+        else break;
+      }
+      if (ty > 0 || by < srcH - 1) {
+        rmin = ty;
+        rmax = by + 1;
+        wasCropped = true;
+      }
+    }
   }
 
   const cropW = Math.max(1, cmax - cmin);
